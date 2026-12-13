@@ -2,6 +2,7 @@
 import errno
 import gettext
 import hashlib
+import io
 import locale
 import os
 import stat
@@ -70,6 +71,7 @@ class MintBackup:
 
         # inidicates whether an operation is taking place.
         self.operating = False
+        self.backup_cancelled = False
 
         # tarfile
         self.tar_archive = None
@@ -290,6 +292,13 @@ class MintBackup:
             model.remove(iter)
 
     def on_close(self, widget):
+        # The backup worker owns the open archive and must finish cleanup.
+        if self.notebook.get_current_page() == TAB_FILE_BACKUP_4:
+            self.backup_cancelled = True
+            self.operating = False
+            Gtk.main_quit()
+            return
+
         # Window destroyed
         if self.tar_archive is not None:
             self.tar_archive.close()
@@ -367,8 +376,7 @@ class MintBackup:
                 path = path.replace(self.home_directory, "~")
                 includes.append(path)
             self.settings.set_strv("included-hidden-paths", includes)
-            thread = threading.Thread(target=self.backup)
-            thread.daemon = True
+            thread = threading.Thread(target=self.backup, daemon=False)
             thread.start()
         elif sel == TAB_FILE_BACKUP_4:
             # show info page.
@@ -533,16 +541,19 @@ class MintBackup:
         try:
             self.operating = True
             self.archive_failed = False
+            if self.backup_cancelled:
+                self.operating = False
+                return
 
             backup_format = self.settings.get_string("backup-format")
             if backup_format == "tar":
-                backup_mode = "w"
+                backup_mode = "x"
             elif backup_format == "tar.gz":
-                backup_mode = "w:gz"
+                backup_mode = "x:gz"
             elif backup_format == "tar.bz2":
-                backup_mode = "w:bz2"
+                backup_mode = "x:bz2"
             elif backup_format == "tar.xz":
-                backup_mode = "w:xz"
+                backup_mode = "x:xz"
             else:
                 print("Invalid format %s. Please choose between tar, tar.gz, tar.bz2 or tar.xz." % backup_format)
                 self.operating = False
@@ -556,43 +567,43 @@ class MintBackup:
             self.num_files = 0
             self.scan_dirs(self.callback_count)
 
-            # Create META file
-            try:
-                of = os.path.join(self.backup_dest, META_FILE)
-                lines = ["num_files: %s\n" % (self.num_files)]
-                with open(of, "w") as out:
-                    out.writelines(lines)
-            except Exception as detail:
-                print(detail)
-                self.errors.append([_("Warning: The meta file could not be saved. This backup will not be accepted for restoration."), None])
+            if self.backup_cancelled:
+                return
 
             self.tar_archive = None
             timestamp = time.strftime("%Y-%m-%d-%H%M-backup", time.localtime())
             self.temp_filename = os.path.join(self.backup_dest, "%s.%s.part" % (timestamp, backup_format))
             self.filename = os.path.join(self.backup_dest, "%s.%s" % (timestamp, backup_format))
 
-            mintfile = os.path.join(self.backup_dest, META_FILE)
+            self.archived_files = 0
             try:
-                self.tar_archive = tarfile.open(name=self.temp_filename, dereference=self.follow_links, mode=backup_mode, bufsize=1024)
-                self.tar_archive.add(mintfile, arcname=META_FILE, recursive=False)
+                # Exclusive creation ensures we never clean up a previous attempt.
+                with tarfile.open(name=self.temp_filename, dereference=self.follow_links,
+                                  mode=backup_mode, bufsize=1024) as self.tar_archive:
+                    # Write metadata directly so there is no separate file to clean up.
+                    data = ("num_files: %s\n" % self.num_files).encode()
+                    info = tarfile.TarInfo(META_FILE)
+                    info.size = len(data)
+                    info.mtime = int(time.time())
+                    self.tar_archive.addfile(info, io.BytesIO(data))
+                    self.scan_dirs(self.callback_add_to_tar)
             except Exception as detail:
                 print(detail)
                 self.errors.append([str(detail), None])
                 self.operating = False
                 self.archive_failed = True
 
-            self.archived_files = 0
-            self.scan_dirs(self.callback_add_to_tar)
-
-            try:
-                if self.tar_archive is not None:
-                    self.tar_archive.close()
-                os.remove(mintfile)
+            if self.backup_cancelled:
                 if not self.archive_failed:
+                    os.remove(self.temp_filename)
+                return
+
+            if not self.archive_failed:
+                try:
                     os.rename(self.temp_filename, self.filename)
-            except Exception as detail:
-                print(detail)
-                self.errors.append([str(detail), None])
+                except OSError as detail:
+                    print(detail)
+                    self.errors.append([str(detail), None])
 
             if self.archived_files < self.num_files:
                 self.errors.append([_("Warning: Some files were not saved. Only %(archived)d files were backed up out of %(total)d.") % {'archived': self.archived_files, 'total': self.num_files}, None])

@@ -47,7 +47,7 @@ class FullDestinationTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.import_home.cleanup()
 
-    def run_backup(self, error, limit, unreadable=False):
+    def run_backup(self, error, limit, unreadable=False, cancel_after=None):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             home = root / 'home'
@@ -68,10 +68,25 @@ class FullDestinationTests(unittest.TestCase):
             app.set_widgets_before_backup = Mock()
             app.set_widgets_after_backup = Mock()
             app.set_progress = Mock()
+            app.backup_cancelled = False
+            app.tar_archive = None
+            if cancel_after:
+                app.notebook = Mock()
+                app.notebook.get_current_page.return_value = self.module.TAB_FILE_BACKUP_4
+                callback = getattr(app, cancel_after)
+
+                def close_window(path):
+                    callback(path)
+                    app.on_close(None)
+
+                setattr(app, cancel_after, close_window)
+
             outputs = []
             real_open = tarfile.open
 
             def open_archive(name, **kwargs):
+                if cancel_after and error is None:
+                    return real_open(name=name, **kwargs)
                 output = LimitedFile(name, limit, error)
                 outputs.append(output)
                 return real_open(fileobj=output, **kwargs)
@@ -85,7 +100,8 @@ class FullDestinationTests(unittest.TestCase):
 
             previous = os.getcwd()
             try:
-                with patch.object(self.module.GLib, 'idle_add', side_effect=lambda f, *args: f(*args)), \
+                with patch.object(self.module.Gtk, "main_quit"), \
+                     patch.object(self.module.GLib, 'idle_add', side_effect=lambda f, *args: f(*args)), \
                      patch.object(self.module.tarfile, 'open', side_effect=open_archive), \
                      patch.object(tarfile, 'bltn_open', side_effect=open_source):
                     app.backup()
@@ -93,6 +109,10 @@ class FullDestinationTests(unittest.TestCase):
                 os.chdir(previous)
                 for output in outputs:
                     output.close()
+            if cancel_after and error is None:
+                self.assertEqual(list(dest.iterdir()), [])
+                app.set_widgets_after_backup.assert_not_called()
+                return
             if error is None:
                 expected = 3 if unreadable else 4
                 self.assertEqual(app.archived_files, expected)
@@ -100,6 +120,7 @@ class FullDestinationTests(unittest.TestCase):
                 self.assertFalse(Path(app.temp_filename).exists())
                 with real_open(app.filename) as archive:
                     self.assertEqual(len(archive.getmembers()), expected + 1)
+                    self.assertEqual(archive.extractfile(self.module.META_FILE).read(), b'num_files: 4\n')
                     self.assertEqual(archive.extractfile('1').read(), b'x' * 4096)
                 self.assertEqual(len(app.errors), 2 if unreadable else 0)
                 app.set_widgets_after_backup.assert_called_once()
@@ -110,9 +131,21 @@ class FullDestinationTests(unittest.TestCase):
             self.assertEqual(app.archived_files, 0)
             self.assertLessEqual(app.set_progress.call_count, 1)
             self.assertTrue(any(os.strerror(error) in str(item) for item in app.errors))
-            app.set_widgets_after_backup.assert_called_once()
+            if cancel_after:
+                app.set_widgets_after_backup.assert_not_called()
+            else:
+                app.set_widgets_after_backup.assert_called_once()
             self.assertTrue(Path(app.temp_filename).exists())
             self.assertFalse(Path(app.filename).exists())
+
+    def test_close_during_count(self):
+        self.run_backup(None, None, cancel_after='callback_count')
+
+    def test_close_after_first_file(self):
+        self.run_backup(None, None, cancel_after='callback_add_to_tar')
+
+    def test_close_after_write_failure_keeps_partial_archive(self):
+        self.run_backup(errno.ENOSPC, 2048, cancel_after='callback_add_to_tar')
 
     def test_successful_backup(self):
         self.run_backup(None, 100000)
