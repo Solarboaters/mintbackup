@@ -854,15 +854,16 @@ class MintBackup:
             package_records = apt_pkg.PackageRecords(cache)
             depcache = apt_pkg.DepCache(cache)
             # Get list of installed Flatpak apps for checking
-            fp_installed_set = set()
+            fp_installed_set = None
             try:
                 fp_result = subprocess.run(["flatpak", "list", "--app", "--columns=application"],
                                           capture_output=True, text=True)
                 if fp_result.returncode == 0:
+                    fp_installed_set = set()
                     for fp_line in fp_result.stdout.strip().split('\n'):
                         if fp_line.strip():
                             fp_installed_set.add(fp_line.strip())
-            except FileNotFoundError:
+            except OSError:
                 pass
 
             for line in source:
@@ -876,7 +877,10 @@ class MintBackup:
                     # Handle Flatpak packages
                     if name.startswith("fp:"):
                         app_id = name[3:]
-                        if app_id not in fp_installed_set:
+                        if fp_installed_set is None:
+                            desc = "%s\n<small>%s</small>" % (GLib.markup_escape_text(app_id), _("Could not list installed Flatpak applications."))
+                            model.append([False, desc, False, name])
+                        elif app_id not in fp_installed_set:
                             desc = "%s\n<small>%s</small>" % (app_id, _("Flatpak application"))
                             model.append([True, desc, True, name])
                         continue
