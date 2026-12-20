@@ -1,5 +1,6 @@
 """Round-trip real directory trees through the backup and restore workers."""
 import importlib.util
+from itertools import product
 import os
 from pathlib import Path
 import tarfile
@@ -25,8 +26,10 @@ class EmptyDirectoryTests(unittest.TestCase):
         cls.import_home.cleanup()
 
     def test_backup_restore_tree(self):
-        for follow_links in (False, True):
-            with self.subTest(follow_links=follow_links), tempfile.TemporaryDirectory() as temp:
+        read_modes = {'tar': 'r:', 'tar.gz': 'r:gz', 'tar.bz2': 'r:bz2', 'tar.xz': 'r:xz'}
+        for backup_format, follow_links in product(read_modes, (False, True)):
+            with self.subTest(backup_format=backup_format, follow_links=follow_links), \
+                 tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 home, dest, restored = [root / name for name in ('home', 'backups', 'restore')]
                 for directory in (home, dest, restored):
@@ -47,8 +50,9 @@ class EmptyDirectoryTests(unittest.TestCase):
                 app.excluded_files = []
                 app.excluded_dirs = [str(home / 'excluded'), str(home / 'excluded-link')]
                 app.errors = []
+                app.backup_cancelled = False
                 app.settings = Mock()
-                app.settings.get_string.return_value = 'tar'
+                app.settings.get_string.return_value = backup_format
                 for name in ('set_widgets_before_backup', 'set_widgets_after_backup', 'set_progress',
                              'set_widgets_before_restore', 'set_widgets_after_restore', 'set_restore_progress'):
                     setattr(app, name, Mock())
@@ -58,7 +62,7 @@ class EmptyDirectoryTests(unittest.TestCase):
                         app.backup()
                         self.assertEqual(app.errors, [])
                         expected_count = 5 if follow_links else 4
-                        with tarfile.open(app.filename) as archive:
+                        with tarfile.open(app.filename, read_modes[backup_format]) as archive:
                             expected = {
                                 '.meta.mint', 'empty', 'nested/leaf',
                                 'filled/data', '.included'}
@@ -75,6 +79,7 @@ class EmptyDirectoryTests(unittest.TestCase):
                         self.assertEqual(app.restored_files, expected_count)
                         for name in ('empty', 'nested/leaf', '.included'):
                             self.assertTrue((restored / name).is_dir())
+                        self.assertEqual((restored / 'linked-empty').is_dir(), follow_links)
                         self.assertEqual((restored / 'empty').stat().st_mode & 0o777, 0o750)
                         self.assertEqual((restored / 'filled/data').read_bytes(), b'preserved data')
                         # Repeating a restore must also count existing directories correctly.
